@@ -11,7 +11,7 @@ import Json.Decode exposing (Decoder)
 import Path
 import Task
 import Test exposing (Test, describe, task, test)
-import Time exposing (Time)
+import Time
 import Toml
 import Toml.Value as Value exposing (Value)
 
@@ -226,7 +226,7 @@ types =
                             |> Result.fromMaybe ""
                         )
         , test "what is written is read" <|
-            \_ -> read settings |> Result.andThen (Toml.encode >> read) |> Expect.equal (read settings)
+            \_ -> read settings |> Result.andThen (Toml.encode >> Result.mapError Toml.errorToString >> Result.andThen read) |> Expect.equal (read settings)
         , test "where it is wrong" <|
             \_ -> read (String.replace "'one'" "1" settings) |> Result.map .port |> Expect.equal (Err "servers[0].host: expected a string, but this is a number")
         , test "a field that is missing" <|
@@ -273,7 +273,8 @@ writing =
                     , l = ( 1, { m = True } )
                     }
                     |> Expect.equal
-                        """g = [1, 2]
+                        (Ok
+                            """g = [1, 2]
 l = [1, { m = true }]
 
 [a]
@@ -291,5 +292,13 @@ f = 1e+30
 [h]
 "i j" = 1
 """
-        , test "a value alone" <| \_ -> Toml.encode [ 1.5 ] |> Expect.equal "value = [1.5]\n"
+                        )
+        , test "a value alone" <|
+            \_ -> Toml.encode [ 1.5 ] |> Result.mapError Toml.errorToString |> Expect.equal (Err "a TOML text is a table, so it needs a value with fields")
+        , test "nothing in a list" <|
+            \_ ->
+                Toml.encode { a = { b = [ [ Just 1 ], [ Just 2, Nothing ] ] } }
+                    |> Result.mapError Toml.errorToString
+                    |> Expect.equal (Err "a.b[1][1]: TOML has no text for `Nothing` in a list")
+        , test "a value of any shape" <| \_ -> Toml.fromValue (Value.List [ Value.Int 1 ]) |> Expect.equal "value = [1]\n"
         ]

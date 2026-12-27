@@ -72,28 +72,28 @@ decode text =
 
 mismatch : Problem -> Error
 mismatch problem =
-    case String.split ": " (Codec.problemToString problem) of
-        [ reason ] ->
-            Mismatch { path = "", reason }
-
-        path :: rest ->
-            Mismatch { path, reason = String.join ": " rest }
-
-        [] ->
-            Mismatch { path = "", reason = "" }
+    let
+        { path, reason } =
+            Codec.problemParts problem
+    in
+    Mismatch { path, reason }
 
 
-{-| The text of a record, a dictionary or whatever else has fields. Those that are `Nothing` are left out. TOML has no text for a value without
-fields: it becomes that of the field `value`.
+{-| The text of a record, a dictionary or whatever else has fields. Those that are `Nothing` are left out.
+
+TOML has no text for a value without fields, nor for a `Nothing` in a list: those are a `Mismatch`, which says where it is.
 -}
-encode : Encode a => a -> String
+encode : Encode a => a -> Result Error String
 encode a =
     case Codec.encode a (Tree []) of
-        Tree (One value :: _) ->
-            fromValue value
+        Tree ((One (Value.Table entries)) :: _) ->
+            Ok (fromValue (Value.Table entries))
 
-        _ ->
-            ""
+        Tree _ ->
+            Err (Mismatch { path = "", reason = "a TOML text is a table, so it needs a value with fields" })
+
+        Refused error ->
+            Err error
 
 
 {-| Read a text of any shape. A list or table can be 500 deep in others.
@@ -305,6 +305,7 @@ foldEntries f entries done =
 -}
 type Tree
     = Tree (List Part)
+    | Refused Error
 
 
 type Part
@@ -315,44 +316,75 @@ type Part
 
 
 put : Value -> Tree -> Tree
-put value (Tree parts) =
-    case parts of
-        (Items items) :: rest ->
+put value tree =
+    case tree of
+        Tree ((Items items) :: rest) ->
             Tree (Items (List.push value items) :: rest)
 
-        (Name name) :: (Fields fields) :: rest ->
+        Tree ((Name name) :: (Fields fields) :: rest) ->
             Tree (Fields (List.push ( name, value ) fields) :: rest)
 
-        _ ->
+        Tree parts ->
             Tree (One value :: parts)
+
+        Refused _ ->
+            tree
 
 
 begin : Part -> Tree -> Tree
-begin part (Tree parts) =
-    Tree (part :: parts)
+begin part tree =
+    case tree of
+        Tree parts ->
+            Tree (part :: parts)
+
+        Refused _ ->
+            tree
 
 
 end : Tree -> Tree
-end (Tree parts) =
-    case parts of
-        (Items items) :: rest ->
+end tree =
+    case tree of
+        Tree ((Items items) :: rest) ->
             put (Value.List items) (Tree rest)
 
-        (Fields fields) :: rest ->
+        Tree ((Fields fields) :: rest) ->
             put (Value.Table fields) (Tree rest)
 
         _ ->
-            Tree parts
+            tree
+
+
+{-| The way to what comes next.
+-}
+wayTo : List Part -> String
+wayTo parts =
+    case parts of
+        (Items items) :: rest ->
+            wayTo rest ++ "[" ++ String.fromInt (List.length items) ++ "]"
+
+        (Name name) :: _ :: rest ->
+            case wayTo rest of
+                "" ->
+                    name
+
+                way ->
+                    way ++ "." ++ name
+
+        _ ->
+            ""
 
 
 instance Writer Tree where
-    writeNull (Tree parts) =
-        case parts of
-            (Name _) :: rest ->
+    writeNull tree =
+        case tree of
+            Tree ((Name _) :: rest) ->
                 Tree rest
 
+            Tree ((Items items) :: rest) ->
+                Refused (Mismatch { path = wayTo (Items items :: rest), reason = "TOML has no text for `Nothing` in a list" })
+
             _ ->
-                Tree parts
+                tree
 
     writeBool b =
         put (Value.Bool b)
@@ -389,7 +421,7 @@ instance Writer Tree where
 -- WRITING A TEXT
 
 
-{-| The text of a value, which is mostly a `Table`; see `encode` for others.
+{-| The text of a value, which is mostly a `Table`. Any other becomes that of the field `value`.
 -}
 fromValue : Value -> String
 fromValue value =
