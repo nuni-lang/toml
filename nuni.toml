@@ -1,0 +1,4 @@
+[project]
+name = "nuni/toml"
+nuni = "0.1.0-alpha.2"
+exposed = ["Toml", "Toml.Value"]

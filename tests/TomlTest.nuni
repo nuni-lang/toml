@@ -1,0 +1,295 @@
+module TomlTest exposing (reading, shared, types, writing)
+
+import Codec exposing (Decode, Encode)
+import Date exposing (Date)
+import Dict exposing (Dict)
+import Expect
+import File
+import Instant exposing (Instant)
+import Json
+import Json.Decode exposing (Decoder)
+import Path
+import Task
+import Test exposing (Test, describe, task, test)
+import Time exposing (Time)
+import Toml
+import Toml.Value as Value exposing (Value)
+
+
+{-| The cases of <https://github.com/toml-lang/toml-test> for 1.1, but those that are not UTF-8, which no `String` can be. What is written of a value
+has to be read as the same.
+-}
+shared : Test
+shared =
+    task "the cases that readers share" <|
+        do
+            text <- File.read (Path.from "tests/toml-test.json") |> Task.mapError File.errorToString
+            all <- Json.Decode.decodeString (Json.Decode.list caseOf) text |> Result.mapError Json.errorToString |> Task.fromResult
+            Task.succeed (Expect.equal ( 711, [] ) ( List.length all, List.filterMap wrong all ))
+
+
+type alias Case =
+    { name : String, text : String, want : Maybe Tagged }
+
+
+{-| How the cases say what a value is.
+-}
+type Tagged
+    = One String String
+    | Many (List Tagged)
+    | Fields (List ( String, Tagged ))
+
+
+caseOf : Decoder Case
+caseOf =
+    Json.Decode.map3 Case
+        (Json.Decode.field "name" Json.Decode.string)
+        (Json.Decode.field "text" Json.Decode.string)
+        (Json.Decode.field "want" (Json.Decode.nullable tagged))
+
+
+tagged : Decoder Tagged
+tagged =
+    Json.Decode.oneOf
+        [ Json.Decode.map2 normal (Json.Decode.field "type" Json.Decode.string) (Json.Decode.field "value" Json.Decode.string)
+        , Json.Decode.map Many (Json.Decode.list (Json.Decode.lazy (\_ -> tagged)))
+        , Json.Decode.map Fields (Json.Decode.keyValuePairs (Json.Decode.lazy (\_ -> tagged)) |> Json.Decode.map (List.sortBy Tuple.first))
+        ]
+
+
+normal : String -> String -> Tagged
+normal kind text =
+    One kind
+        (Maybe.withDefault text
+            (case kind of
+                "float" ->
+                    String.toFloat text |> Maybe.map String.fromFloat
+
+                "datetime" ->
+                    Instant.fromIso text |> Maybe.map Instant.toIso
+
+                "datetime-local" ->
+                    Time.fromIso (String.dropLeft 11 text) |> Maybe.map (\time -> String.left 10 text ++ "T" ++ Time.toIso time)
+
+                "time-local" ->
+                    Time.fromIso text |> Maybe.map Time.toIso
+
+                _ ->
+                    Nothing
+            )
+        )
+
+
+tag : Value -> Tagged
+tag value =
+    case value of
+        Value.String text ->
+            One "string" text
+
+        Value.Int n ->
+            One "integer" (String.fromInt n)
+
+        Value.Float x ->
+            One "float"
+                (if isNaN x then
+                    "nan"
+
+                 else if isInfinite x then
+                    if x > 0 then
+                        "inf"
+
+                    else
+                        "-inf"
+
+                 else
+                    String.fromFloat x
+                )
+
+        Value.Bool b ->
+            One "bool"
+                (if b then
+                    "true"
+
+                 else
+                    "false"
+                )
+
+        Value.Instant instant ->
+            One "datetime" (Instant.toIso instant)
+
+        Value.DateTime date time ->
+            One "datetime-local" (Date.toIso date ++ "T" ++ Time.toIso time)
+
+        Value.Date date ->
+            One "date-local" (Date.toIso date)
+
+        Value.Time time ->
+            One "time-local" (Time.toIso time)
+
+        Value.List items ->
+            Many (List.map tag items)
+
+        Value.Table entries ->
+            Fields (List.map (Tuple.mapSecond tag) entries |> List.sortBy Tuple.first)
+
+
+wrong : Case -> Maybe String
+wrong { name, text, want } =
+    case ( Toml.toValue text, want ) of
+        ( Ok value, Just expected ) ->
+            if tag value /= expected then
+                Just (name ++ ": " ++ Debug.toString (tag value) ++ " and not " ++ Debug.toString expected)
+
+            else if (Toml.toValue (Toml.fromValue value) |> Result.map tag) /= Ok expected then
+                Just (name ++ " when written: " ++ Toml.fromValue value)
+
+            else
+                Nothing
+
+        ( Ok _, Nothing ) ->
+            Just (name ++ " is taken")
+
+        ( Err why, Just _ ) ->
+            Just (name ++ ": " ++ Toml.errorToString why)
+
+        ( Err _, Nothing ) ->
+            Nothing
+
+
+type Level
+    = Quiet
+    | Loud Int
+    deriving (Decode, Encode)
+
+
+type alias Settings =
+    { port : Int
+    , name : Maybe String
+    , ratio : Float
+    , level : Level
+    , since : Date
+    , at : Maybe Instant
+    , servers : List { host : String, tags : List String }
+    , words : Dict String Int
+    }
+
+
+settings : String
+settings =
+    """# Settings
+port = 8_080
+ratio = 2
+level = { Loud = 3 }
+since = 2026-01-02
+at = 2026-01-02 10:00:00Z
+unknown = [1, [2]]
+words."a b" = 1
+words.c = 0x10
+
+[[servers]]
+host = 'one'
+tags = ["x",
+  "y", # last
+]
+[[servers]]
+host = "two"
+tags = []
+"""
+
+
+types : Test
+types =
+    let
+        read : String -> Result String Settings
+        read text =
+            Toml.decode text |> Result.mapError Toml.errorToString
+    in
+    describe "types"
+        [ test "a record" <|
+            \_ ->
+                read settings
+                    |> Expect.equal
+                        (Maybe.map2
+                            (\since at ->
+                                { port = 8080
+                                , name = Nothing
+                                , ratio = 2
+                                , level = Loud 3
+                                , since
+                                , at = Just at
+                                , servers = [ { host = "one", tags = [ "x", "y" ] }, { host = "two", tags = [] } ]
+                                , words = Dict.fromList [ ( "a b", 1 ), ( "c", 16 ) ]
+                                }
+                            )
+                            (Date.fromIso "2026-01-02")
+                            (Instant.fromIso "2026-01-02T10:00:00Z")
+                            |> Result.fromMaybe ""
+                        )
+        , test "what is written is read" <|
+            \_ -> read settings |> Result.andThen (Toml.encode >> read) |> Expect.equal (read settings)
+        , test "where it is wrong" <|
+            \_ -> read (String.replace "'one'" "1" settings) |> Result.map .port |> Expect.equal (Err "servers[0].host: expected a string, but this is a number")
+        , test "a field that is missing" <|
+            \_ -> read (String.replace "ratio" "ration" settings) |> Result.map .port |> Expect.equal (Err "expected a field \"ratio\"")
+        ]
+
+
+reading : Test
+reading =
+    let
+        is name text expected =
+            test name <| \_ -> Toml.toValue text |> Result.mapError Toml.errorToString |> Result.map tag |> Expect.equal (Err expected)
+    in
+    describe "what is wrong"
+        [ is "no value" "a = 1\nb =" "line 2, column 4: expected a value"
+        , is "a word" "a = yes" "line 1, column 5: `yes` is no value; a text needs quotes"
+        , is "a number" "a = 012" "line 1, column 5: `012` is no number that fits in 64 bits, no date and no time"
+        , is "a name twice" "\"é\".a = 1\n\"é\".a = 2" "line 2, column 1: `a` has a value already"
+        , is "a table twice" "[a]\n[b]\n[a]" "line 3, column 2: the table `a` is there already"
+        , is "two on a line" "a = \"é\" b = 2" "line 1, column 9: expected the end of the line"
+        , is "too deep" ("a = " ++ String.repeat 100000 "[") "line 1, column 505: more than 500 tables and lists in each other"
+        , is "too many names" (String.repeat 100000 "a." ++ "a = 1") "line 1, column 1000: more than 500 tables and lists in each other"
+        , test "many entries" <|
+            \_ ->
+                List.range 1 50000
+                    |> List.map (\i -> "[t" ++ String.fromInt i ++ "]\nx.y = 1\n[t" ++ String.fromInt i ++ ".z]\n")
+                    |> String.concat
+                    |> Toml.toValue
+                    |> Result.map (Value.get [ "t50000", "x", "y" ])
+                    |> Expect.equal (Ok (Just (Value.Int 1)))
+        ]
+
+
+writing : Test
+writing =
+    describe "writing"
+        [ test "tables come last" <|
+            \_ ->
+                Toml.encode
+                    { a = { b = { c = 1 }, d = Just "x\n\"" }
+                    , e = [ { f = 1.0 }, { f = 1.0e30 } ]
+                    , g = [ 1, 2 ]
+                    , h = Dict.fromList [ ( "i j", Just 1 ), ( "k", Nothing ) ]
+                    , l = ( 1, { m = True } )
+                    }
+                    |> Expect.equal
+                        """g = [1, 2]
+l = [1, { m = true }]
+
+[a]
+d = "x\\n\\""
+
+[a.b]
+c = 1
+
+[[e]]
+f = 1.0
+
+[[e]]
+f = 1e+30
+
+[h]
+"i j" = 1
+"""
+        , test "a value alone" <| \_ -> Toml.encode [ 1.5 ] |> Expect.equal "value = [1.5]\n"
+        ]

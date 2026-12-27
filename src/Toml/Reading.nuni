@@ -1,0 +1,1052 @@
+module Toml.Reading exposing (Wrong(..), document)
+
+{-| From a text to its value, as <https://toml.io/en/v1.1.0> has it.
+-}
+
+import Bytes exposing (Bytes)
+import Date
+import Dict exposing (Dict)
+import Instant
+import Time
+import Toml.Value as Value exposing (Value)
+
+
+{-| The byte where something is wrong, and what.
+-}
+type Wrong
+    = Wrong Int String
+
+
+type alias Step a =
+    Result Wrong ( a, Int )
+
+
+
+-- TABLES THAT ARE STILL READ
+
+
+{-| `at` has the place of each name in `entries`.
+-}
+type alias Open =
+    { made : Made, at : Dict String Int, entries : List ( String, Node ) }
+
+
+{-| How a table came to be, on which it depends who may add to it.
+-}
+type Made
+    = OnTheWay -- A `[a.b]` made `a`. There may be an `[a]` later.
+    | Named -- It had its header.
+    | Dotted Int -- `a.b = 1` made `a`, below this header. Below others nothing can be added, but tables in it.
+
+
+type Node
+    = Leaf Value
+    | Branch Open
+    | Branches (List Open)
+
+
+{-| `open` is the table that is written to, which belongs at `path` in `root`. A root that is written to has no path.
+-}
+type alias State =
+    { root : Open, path : List String, open : Open, section : Int }
+
+
+new : Made -> Open
+new made =
+    { made, at = Dict.empty, entries = [] }
+
+
+find : String -> Open -> Maybe Node
+find name table =
+    Dict.get name table.at |> Maybe.andThen (\i -> List.get i table.entries) |> Maybe.map Tuple.second
+
+
+{-| Changes what a name has, or adds it.
+-}
+change : String -> (Maybe Node -> Node) -> Open -> Open
+change name f table =
+    case Dict.get name table.at of
+        Just i ->
+            { table | entries = List.update i (\( same, node ) -> ( same, f (Just node) )) table.entries }
+
+        Nothing ->
+            { table | at = Dict.insert name (List.length table.entries) table.at, entries = List.push ( name, f Nothing ) table.entries }
+
+
+{-| Changes the table at a path, for which `[[a]]` is the last of its tables. Those that are not there are made.
+-}
+changeAt : List String -> Made -> (Open -> Open) -> Open -> Open
+changeAt path made f table =
+    case path of
+        [] ->
+            f table
+
+        name :: rest ->
+            change name
+                (\node ->
+                    case node of
+                        Just (Branch inner) ->
+                            Branch (changeAt rest made f inner)
+
+                        Just (Branches all) ->
+                            Branches (List.update (List.length all - 1) (changeAt rest made f) all)
+
+                        Just other ->
+                            other
+
+                        Nothing ->
+                            Branch (changeAt rest made f (new made))
+                )
+                table
+
+
+tableAt : List String -> Open -> Maybe Open
+tableAt path table =
+    case path of
+        [] ->
+            Just table
+
+        name :: rest ->
+            case find name table of
+                Just (Branch inner) ->
+                    tableAt rest inner
+
+                Just (Branches all) ->
+                    List.last all |> Maybe.andThen (tableAt rest)
+
+                _ ->
+                    Nothing
+
+
+closed : State -> Open
+closed { root, path, open } =
+    if List.isEmpty path then
+        open
+
+    else
+        changeAt path OnTheWay (\_ -> open) root
+
+
+finished : Open -> Value
+finished table =
+    Value.Table (List.map (\( name, node ) -> ( name, valueOf node )) table.entries)
+
+
+valueOf : Node -> Value
+valueOf node =
+    case node of
+        Leaf value ->
+            value
+
+        Branch table ->
+            finished table
+
+        Branches all ->
+            Value.List (List.map finished all)
+
+
+{-| Whether a `[table]`, or a `[[table]]` if it is one of several, may be there.
+-}
+mayOpen : Bool -> Int -> List String -> Open -> Result Wrong ()
+mayOpen isOneOfMany i path table =
+    case path of
+        [] ->
+            Ok ()
+
+        name :: rest ->
+            case find name table of
+                Nothing ->
+                    Ok ()
+
+                Just (Leaf _) ->
+                    Err (Wrong i ("`" ++ name ++ "` has a value already"))
+
+                Just (Branch inner) ->
+                    if not (List.isEmpty rest) then
+                        mayOpen isOneOfMany i rest inner
+
+                    else if inner.made == OnTheWay && not isOneOfMany then
+                        Ok ()
+
+                    else
+                        Err (Wrong i ("the table `" ++ name ++ "` is there already"))
+
+                Just (Branches all) ->
+                    if List.isEmpty rest then
+                        if isOneOfMany then
+                            Ok ()
+
+                        else
+                            Err (Wrong i ("`" ++ name ++ "` is a list of tables, which have `[[" ++ name ++ "]]`"))
+
+                    else
+                        case List.last all of
+                            Just inner ->
+                                mayOpen isOneOfMany i rest inner
+
+                            Nothing ->
+                                Ok ()
+
+
+{-| Whether a value may be there.
+-}
+mayAdd : Int -> Int -> List String -> Open -> Result Wrong ()
+mayAdd section i path table =
+    case path of
+        [] ->
+            Ok ()
+
+        name :: rest ->
+            case find name table of
+                Nothing ->
+                    Ok ()
+
+                Just (Branch inner) ->
+                    if not (List.isEmpty rest) && (inner.made == OnTheWay || inner.made == Dotted section) then
+                        mayAdd section i rest inner
+
+                    else
+                        Err (Wrong i ("the table `" ++ name ++ "` is there already"))
+
+                Just _ ->
+                    Err (Wrong i ("`" ++ name ++ "` has a value already"))
+
+
+add : Int -> List String -> Value -> Open -> Open
+add section path value table =
+    case path of
+        [] ->
+            table
+
+        [ name ] ->
+            change name (\_ -> Leaf value) table
+
+        name :: rest ->
+            change name
+                (\node ->
+                    case node of
+                        Just (Branch inner) ->
+                            Branch (add section rest value { inner | made = Dotted section })
+
+                        _ ->
+                            Branch (add section rest value (new (Dotted section)))
+                )
+                table
+
+
+
+-- LINES
+
+
+{-| -}
+document : String -> Result Wrong Value
+document source =
+    let
+        bytes =
+            Bytes.fromString source
+
+        root =
+            new Named
+    in
+    expressions bytes
+        (if String.startsWith "\u{FEFF}" source then
+            3
+
+         else
+            0
+        )
+        { root, path = [], open = root, section = 1 }
+
+
+expressions : Bytes -> Int -> State -> Result Wrong Value
+expressions bytes at state =
+    let
+        i =
+            spaces bytes at
+    in
+    case byteAt i bytes of
+        91 ->
+            header bytes i state |> Result.andThen (\( next, end ) -> lineEnd bytes end |> Result.andThen (\after -> expressions bytes after next))
+
+        35 ->
+            lineEnd bytes i |> Result.andThen (\after -> expressions bytes after state)
+
+        10 ->
+            expressions bytes (i + 1) state
+
+        13 ->
+            lineEnd bytes i |> Result.andThen (\after -> expressions bytes after state)
+
+        256 ->
+            Ok (finished (closed state))
+
+        _ ->
+            let
+                { root, path, open, section } =
+                    state
+            in
+            entry bytes i 0 section open
+                |> Result.andThen (\( more, end ) -> lineEnd bytes end |> Result.andThen (\after -> expressions bytes after { root, path, open = more, section }))
+
+
+header : Bytes -> Int -> State -> Step State
+header bytes start state =
+    let
+        isOneOfMany =
+            byteAt (start + 1) bytes == 91
+
+        first =
+            if isOneOfMany then
+                start + 2
+
+            else
+                start + 1
+
+        section =
+            state.section + 1
+
+        -- Last, as it changes what is there if nobody else holds it.
+        root =
+            closed state
+    in
+    do
+        ( path, end ) <- keys bytes (spaces bytes first)
+        after <- expect bytes end 93 "]"
+        last <- (if isOneOfMany then expect bytes after 93 "]]" else Ok after)
+        mayOpen isOneOfMany first path root
+        if isOneOfMany then
+            let
+                parent =
+                    List.take (List.length path - 1) path
+
+                name =
+                    List.last path |> Maybe.withDefault ""
+
+                more node =
+                    case node of
+                        Just (Branches all) ->
+                            Branches (List.push (new Named) all)
+
+                        _ ->
+                            Branches [ new Named ]
+            in
+            Ok ( { root = changeAt parent OnTheWay (change name more) root, path, open = new Named, section }, last )
+
+        else
+            let
+                open =
+                    tableAt path root |> Maybe.withDefault (new Named)
+            in
+            Ok ( { root, path, open = { open | made = Named }, section }, last )
+
+
+expect : Bytes -> Int -> Int -> String -> Result Wrong Int
+expect bytes i byte name =
+    if byteAt i bytes == byte then
+        Ok (i + 1)
+
+    else
+        Err (Wrong i ("expected `" ++ name ++ "`"))
+
+
+{-| After a comment, if there is one, and the end of the line.
+-}
+lineEnd : Bytes -> Int -> Result Wrong Int
+lineEnd bytes at =
+    let
+        i =
+            spaces bytes at
+    in
+    case byteAt i bytes of
+        35 ->
+            comment bytes i |> Result.andThen (lineEnd bytes)
+
+        10 ->
+            Ok (i + 1)
+
+        13 ->
+            if byteAt (i + 1) bytes == 10 then
+                Ok (i + 2)
+
+            else
+                Err (Wrong i "a carriage return without a line feed")
+
+        256 ->
+            Ok i
+
+        _ ->
+            Err (Wrong i "expected the end of the line")
+
+
+{-| To its end, which stays.
+-}
+comment : Bytes -> Int -> Result Wrong Int
+comment bytes i =
+    case Bytes.indexOfAny controls i bytes of
+        Nothing ->
+            Ok (Bytes.width bytes)
+
+        Just end ->
+            if byteAt end bytes == 10 || byteAt end bytes == 13 && byteAt (end + 1) bytes == 10 then
+                Ok end
+
+            else
+                Err (Wrong end "a control character in a comment")
+
+
+{-| Over spaces, line ends and comments.
+-}
+blank : Bytes -> Int -> Result Wrong Int
+blank bytes at =
+    let
+        i =
+            spaces bytes at
+
+        byte =
+            byteAt i bytes
+    in
+    if byte == 10 || byte == 13 || byte == 35 then
+        lineEnd bytes i |> Result.andThen (blank bytes)
+
+    else
+        Ok i
+
+
+spaces : Bytes -> Int -> Int
+spaces bytes i =
+    if byteAt i bytes == 32 || byteAt i bytes == 9 then
+        spaces bytes (i + 1)
+
+    else
+        i
+
+
+{-| 256 at the end.
+-}
+byteAt : Int -> Bytes -> Int
+byteAt i bytes =
+    Bytes.get i bytes |> Maybe.withDefault 256
+
+
+
+-- ENTRIES
+
+
+{-| `a.b = 1`, added to a table. `depth` is how many lists and tables this is in.
+-}
+entry : Bytes -> Int -> Int -> Int -> Open -> Step Open
+entry bytes start depth section table =
+    do
+        ( path, i ) <- keys bytes start
+        after <- expect bytes i 61 "="
+        mayAdd section start path table
+        ( value, end ) <- anyValue bytes (spaces bytes after) depth
+        Ok ( add section path value table, end )
+
+
+{-| The names between dots, and the spaces after.
+-}
+keys : Bytes -> Int -> Step (List String)
+keys bytes start =
+    keysFrom bytes start []
+
+
+keysFrom : Bytes -> Int -> List String -> Step (List String)
+keysFrom bytes start before =
+    do
+        ( name, end ) <- key bytes start
+        let
+            i =
+                spaces bytes end
+
+            all =
+                List.push name before
+        if byteAt i bytes /= 46 then
+            Ok ( all, i )
+
+        else if List.length all == deepest then
+            tooDeep i
+
+        else
+            keysFrom bytes (spaces bytes (i + 1)) all
+
+
+key : Bytes -> Int -> Step String
+key bytes i =
+    case byteAt i bytes of
+        34 ->
+            quoted bytes (i + 1)
+
+        39 ->
+            literal bytes (i + 1)
+
+        _ ->
+            let
+                end =
+                    Bytes.indexOfNone bare i bytes |> Maybe.withDefault (Bytes.width bytes)
+            in
+            if end == i then
+                Err (Wrong i "expected a name")
+
+            else
+                Ok ( part i end bytes, end )
+
+
+bare : Bytes
+bare =
+    Bytes.fromString "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+part : Int -> Int -> Bytes -> String
+part start end bytes =
+    Bytes.toStringLossy (Bytes.slice start end bytes)
+
+
+{-| So that a text cannot use up the stack.
+-}
+deepest : Int
+deepest =
+    500
+
+
+tooDeep : Int -> Result Wrong a
+tooDeep i =
+    Err (Wrong i ("more than " ++ String.fromInt deepest ++ " tables and lists in each other"))
+
+
+
+-- VALUES
+
+
+anyValue : Bytes -> Int -> Int -> Step Value
+anyValue bytes i depth =
+    case byteAt i bytes of
+        34 ->
+            text bytes i 34 quoted |> Result.map (Tuple.mapFirst Value.String)
+
+        39 ->
+            text bytes i 39 literal |> Result.map (Tuple.mapFirst Value.String)
+
+        91 ->
+            if depth == deepest then
+                tooDeep i
+
+            else
+                blank bytes (i + 1) |> Result.andThen (\first -> items bytes first (depth + 1) [])
+
+        123 ->
+            if depth == deepest then
+                tooDeep i
+
+            else
+                blank bytes (i + 1) |> Result.andThen (\first -> fields bytes first (depth + 1) (new Named))
+
+        _ ->
+            scalar bytes i
+
+
+items : Bytes -> Int -> Int -> List Value -> Step Value
+items bytes i depth before =
+    if byteAt i bytes == 93 then
+        Ok ( Value.List before, i + 1 )
+
+    else
+        do
+            ( value, end ) <- anyValue bytes i depth
+            after <- blank bytes end
+            next <- comma bytes after 93 "]"
+            items bytes next depth (List.push value before)
+
+
+{-| Over a comma, or else to the end of the list or table.
+-}
+comma : Bytes -> Int -> Int -> String -> Result Wrong Int
+comma bytes i end name =
+    if byteAt i bytes == 44 then
+        blank bytes (i + 1)
+
+    else if byteAt i bytes == end then
+        Ok i
+
+    else
+        Err (Wrong i ("expected `,` or `" ++ name ++ "`"))
+
+
+fields : Bytes -> Int -> Int -> Open -> Step Value
+fields bytes i depth before =
+    if byteAt i bytes == 125 then
+        Ok ( finished before, i + 1 )
+
+    else
+        do
+            ( table, end ) <- entry bytes i depth 0 before
+            after <- blank bytes end
+            next <- comma bytes after 125 "}"
+            fields bytes next depth table
+
+
+
+-- TEXTS
+
+
+{-| One in one quote or in three.
+-}
+text : Bytes -> Int -> Int -> (Bytes -> Int -> Step String) -> Step String
+text bytes i quote onOneLine =
+    if byteAt (i + 1) bytes == quote && byteAt (i + 2) bytes == quote then
+        long bytes
+            quote
+            (if byteAt (i + 3) bytes == 10 then
+                i + 4
+
+             else if byteAt (i + 3) bytes == 13 && byteAt (i + 4) bytes == 10 then
+                i + 5
+
+             else
+                i + 3
+            )
+            ""
+
+    else
+        onOneLine bytes (i + 1)
+
+
+controls : Bytes
+controls =
+    Bytes.fromList (127 :: List.filter ((/=) 9) (List.range 0 31))
+
+
+stopsQuoted : Bytes
+stopsQuoted =
+    Bytes.append controls (Bytes.fromString "\"\\")
+
+
+stopsLiteral : Bytes
+stopsLiteral =
+    Bytes.append controls (Bytes.fromString "'")
+
+
+literal : Bytes -> Int -> Step String
+literal bytes start =
+    case Bytes.indexOfAny stopsLiteral start bytes of
+        Just end ->
+            if byteAt end bytes == 39 then
+                Ok ( part start end bytes, end + 1 )
+
+            else
+                notInText bytes end
+
+        Nothing ->
+            Err (Wrong (Bytes.width bytes) "expected `'` at the end of a text")
+
+
+quoted : Bytes -> Int -> Step String
+quoted bytes start =
+    quotedFrom bytes start ""
+
+
+quotedFrom : Bytes -> Int -> String -> Step String
+quotedFrom bytes start before =
+    case Bytes.indexOfAny stopsQuoted start bytes of
+        Just end ->
+            let
+                all =
+                    before ++ part start end bytes
+            in
+            case byteAt end bytes of
+                34 ->
+                    Ok ( all, end + 1 )
+
+                92 ->
+                    escape bytes (end + 1) |> Result.andThen (\( c, after ) -> quotedFrom bytes after (all ++ c))
+
+                _ ->
+                    notInText bytes end
+
+        Nothing ->
+            Err (Wrong (Bytes.width bytes) "expected `\"` at the end of a text")
+
+
+notInText : Bytes -> Int -> Result Wrong a
+notInText bytes i =
+    if byteAt i bytes == 10 || byteAt i bytes == 13 then
+        Err (Wrong i "a text in one quote ends on its line")
+
+    else
+        Err (Wrong i "a control character in a text, which needs an escape such as `\\u0000`")
+
+
+{-| In three quotes. Two may be in it, also right before the end.
+-}
+long : Bytes -> Int -> Int -> String -> Step String
+long bytes quote start before =
+    case Bytes.indexOfAny (if quote == 34 then stopsQuoted else stopsLiteral) start bytes of
+        Nothing ->
+            Err (Wrong (Bytes.width bytes) "expected three quotes at the end of a text")
+
+        Just end ->
+            let
+                all =
+                    before ++ part start end bytes
+
+                byte =
+                    byteAt end bytes
+            in
+            if byte == quote then
+                let
+                    count =
+                        quotesFrom bytes quote end 0
+                in
+                if count < 3 then
+                    long bytes quote (end + count) (all ++ part end (end + count) bytes)
+
+                else
+                    Ok ( all ++ part (end + 3) (end + count) bytes, end + count )
+
+            else if byte == 10 then
+                long bytes quote (end + 1) (all ++ "\n")
+
+            else if byte == 13 && byteAt (end + 1) bytes == 10 then
+                long bytes quote (end + 2) (all ++ "\n")
+
+            else if byte == 92 then
+                case continued bytes (end + 1) False of
+                    Just next ->
+                        long bytes quote next all
+
+                    Nothing ->
+                        escape bytes (end + 1) |> Result.andThen (\( c, after ) -> long bytes quote after (all ++ c))
+
+            else
+                notInText bytes end
+
+
+{-| How many, up to the five that can be at the end.
+-}
+quotesFrom : Bytes -> Int -> Int -> Int -> Int
+quotesFrom bytes quote i count =
+    if count < 5 && byteAt i bytes == quote then
+        quotesFrom bytes quote (i + 1) (count + 1)
+
+    else
+        count
+
+
+{-| After a `\` at the end of a line, with all blank after it.
+-}
+continued : Bytes -> Int -> Bool -> Maybe Int
+continued bytes at hasEnded =
+    let
+        i =
+            spaces bytes at
+    in
+    if byteAt i bytes == 10 then
+        continued bytes (i + 1) True
+
+    else if byteAt i bytes == 13 && byteAt (i + 1) bytes == 10 then
+        continued bytes (i + 2) True
+
+    else if hasEnded then
+        Just i
+
+    else
+        Nothing
+
+
+escape : Bytes -> Int -> Step String
+escape bytes i =
+    case byteAt i bytes of
+        34 ->
+            Ok ( "\"", i + 1 )
+
+        92 ->
+            Ok ( "\\", i + 1 )
+
+        98 ->
+            Ok ( "\u{0008}", i + 1 )
+
+        101 ->
+            Ok ( "\u{001B}", i + 1 )
+
+        102 ->
+            Ok ( "\u{000C}", i + 1 )
+
+        110 ->
+            Ok ( "\n", i + 1 )
+
+        114 ->
+            Ok ( "\u{000D}", i + 1 )
+
+        116 ->
+            Ok ( "\t", i + 1 )
+
+        120 ->
+            coded bytes (i + 1) 2
+
+        117 ->
+            coded bytes (i + 1) 4
+
+        85 ->
+            coded bytes (i + 1) 8
+
+        _ ->
+            Err (Wrong i "there is no such escape; a `\\` alone is written `\\\\`")
+
+
+coded : Bytes -> Int -> Int -> Step String
+coded bytes i size =
+    case numberOf 16 (part i (i + size) bytes) of
+        Just code ->
+            if Bytes.width bytes < i + size || code > 0x0010FFFF || code >= 0xD800 && code <= 0xDFFF then
+                Err (Wrong i "this is no character")
+
+            else
+                Ok ( String.fromChar (Char.fromCode code), i + size )
+
+        Nothing ->
+            Err (Wrong i ("expected " ++ String.fromInt size ++ " digits, 0 to 9 and A to F"))
+
+
+
+-- NUMBERS, DATES, TRUE AND FALSE
+
+
+scalar : Bytes -> Int -> Step Value
+scalar bytes i =
+    let
+        first =
+            Bytes.indexOfNone plain i bytes |> Maybe.withDefault (Bytes.width bytes)
+
+        -- A date and a time may have a space between them.
+        end =
+            if byteAt first bytes == 32 && first == i + 10 && byteAt (i + 4) bytes == 45 && isDigitAt (first + 1) bytes && isDigitAt (first + 2) bytes then
+                Bytes.indexOfNone plain (first + 1) bytes |> Maybe.withDefault (Bytes.width bytes)
+
+            else
+                first
+
+        word =
+            part i end bytes
+    in
+    if end == i then
+        Err (Wrong i "expected a value")
+
+    else
+        case scalarOf word of
+            Just value ->
+                Ok ( value, end )
+
+            Nothing ->
+                Err
+                    (Wrong i
+                        (if isDigitAt i bytes || byteAt i bytes == 43 || byteAt i bytes == 45 then
+                            "`" ++ word ++ "` is no number that fits in 64 bits, no date and no time"
+
+                         else
+                            "`" ++ word ++ "` is no value; a text needs quotes"
+                        )
+                    )
+
+
+plain : Bytes
+plain =
+    Bytes.append bare (Bytes.fromString "+.:")
+
+
+isDigitAt : Int -> Bytes -> Bool
+isDigitAt i bytes =
+    byteAt i bytes >= 48 && byteAt i bytes <= 57
+
+
+scalarOf : String -> Maybe Value
+scalarOf word =
+    case word of
+        "true" ->
+            Just (Value.Bool True)
+
+        "false" ->
+            Just (Value.Bool False)
+
+        _ ->
+            if String.contains ":" word || String.slice 4 5 word == "-" && String.slice 7 8 word == "-" then
+                dated word
+
+            else
+                case String.left 2 word of
+                    "0x" ->
+                        numberOf 16 (String.dropLeft 2 word) |> Maybe.map Value.Int
+
+                    "0o" ->
+                        numberOf 8 (String.dropLeft 2 word) |> Maybe.map Value.Int
+
+                    "0b" ->
+                        numberOf 2 (String.dropLeft 2 word) |> Maybe.map Value.Int
+
+                    _ ->
+                        decimal word
+
+
+dated : String -> Maybe Value
+dated word =
+    let
+        date =
+            Date.fromIso (String.left 10 word)
+
+        time =
+            Time.fromIso (String.dropLeft 11 word)
+    in
+    if String.slice 2 3 word == ":" then
+        Maybe.map Value.Time (Time.fromIso word)
+
+    else if String.length word == 10 then
+        Maybe.map Value.Date date
+
+    else if List.member (String.slice 10 11 word) [ "T", "t", " " ] && isDate (String.left 10 word) then
+        case Maybe.map2 Value.DateTime date time of
+            Just value ->
+                Just value
+
+            Nothing ->
+                Maybe.map Value.Instant (Instant.fromIso word)
+
+    else
+        Nothing
+
+
+isDate : String -> Bool
+isDate word =
+    Date.fromIso word /= Nothing
+
+
+{-| Digits with `_` between them.
+-}
+numberOf : Int -> String -> Maybe Int
+numberOf base digits =
+    case withoutLines digits of
+        Just some ->
+            String.foldl (digit base) (Just 0) some
+
+        Nothing ->
+            Nothing
+
+
+digit : Int -> Char -> Maybe Int -> Maybe Int
+digit base c before =
+    let
+        code =
+            Char.toCode (Char.toLower c)
+
+        value =
+            if code >= 97 then
+                code - 87
+
+            else
+                code - 48
+    in
+    case before of
+        Just n ->
+            if value < 0 || value >= base || n > (0x7FFFFFFFFFFFFFFF - value) // base then
+                Nothing
+
+            else
+                Just (n * base + value)
+
+        Nothing ->
+            Nothing
+
+
+withoutLines : String -> Maybe String
+withoutLines digits =
+    if digits == "" || String.startsWith "_" digits || String.endsWith "_" digits || String.contains "__" digits then
+        Nothing
+
+    else
+        Just (String.replace "_" "" digits)
+
+
+decimal : String -> Maybe Value
+decimal word =
+    let
+        size =
+            if String.startsWith "-" word || String.startsWith "+" word then
+                String.dropLeft 1 word
+
+            else
+                word
+
+        isWhole =
+            String.all (\c -> Char.isDigit c || c == '_') size
+
+        withoutPlus =
+            if String.startsWith "+" word then
+                size
+
+            else
+                word
+    in
+    if size == "inf" || size == "nan" then
+        Just
+            (Value.Float
+                (if size == "nan" then
+                    0 / 0
+
+                 else if String.startsWith "-" word then
+                    -1 / 0
+
+                 else
+                    1 / 0
+                )
+            )
+
+    else if isWhole then
+        if isPlainWhole size then
+            withoutLines withoutPlus |> Maybe.andThen String.toInt |> Maybe.map Value.Int
+
+        else
+            Nothing
+
+    else
+        case String.split "e" (String.replace "E" "e" size) of
+            [ base ] ->
+                if isBase base then
+                    floatOf withoutPlus
+
+                else
+                    Nothing
+
+            [ base, exponent ] ->
+                if (isBase base || isPlainWhole base) && isDigits (if String.startsWith "-" exponent || String.startsWith "+" exponent then String.dropLeft 1 exponent else exponent) then
+                    floatOf withoutPlus
+
+                else
+                    Nothing
+
+            _ ->
+                Nothing
+
+
+floatOf : String -> Maybe Value
+floatOf word =
+    String.toFloat (String.replace "_" "" word) |> Maybe.map Value.Float
+
+
+isDigits : String -> Bool
+isDigits word =
+    withoutLines word /= Nothing && String.all (\c -> Char.isDigit c || c == '_') word
+
+
+{-| No 0 before others.
+-}
+isPlainWhole : String -> Bool
+isPlainWhole word =
+    isDigits word && (word == "0" || not (String.startsWith "0" word))
+
+
+isBase : String -> Bool
+isBase word =
+    case String.split "." word of
+        [ whole, fraction ] ->
+            isPlainWhole whole && isDigits fraction
+
+        _ ->
+            False

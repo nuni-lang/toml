@@ -1,0 +1,588 @@
+module Toml exposing
+    ( decode, encode, Error(..), errorToString
+    , toValue, fromValue
+    )
+
+{-| Files of settings, in [TOML](https://toml.io) 1.1.
+
+    import Toml
+
+    type alias Settings =
+        { port : Int, name : Maybe String, servers : List { host : String, since : Date } }
+
+    settings : Result Toml.Error Settings
+    settings =
+        Toml.decode """
+    port = 8080
+
+    [[servers]]
+    host = "one.example"
+    since = 2026-01-02
+    """
+
+What a type looks like is as in JSON; see `Codec`. A date is read as `Date`, `Time` or `Instant`, or as a `String`.
+
+@docs decode, encode, Error, errorToString
+
+
+# Of any shape
+
+@docs toValue, fromValue
+
+-}
+
+import Bytes
+import Codec exposing (Decode, Encode, Problem, Reader(..), Writer(..))
+import Date
+import Instant
+import Time
+import Toml.Reading as Reading exposing (Wrong(..))
+import Toml.Value as Value exposing (Value)
+
+
+{-| The text is not TOML, or it is but not what the type looks like: then with the way to the place, such as `servers[2].host`.
+-}
+type Error
+    = Malformed { line : Int, column : Int, reason : String }
+    | Mismatch { path : String, reason : String }
+
+
+{-| `line 3, column 8: expected a value` or `servers[2].port: expected an integer`
+-}
+errorToString : Error -> String
+errorToString error =
+    case error of
+        Malformed { line, column, reason } ->
+            "line " ++ String.fromInt line ++ ", column " ++ String.fromInt column ++ ": " ++ reason
+
+        Mismatch { path, reason } ->
+            if path == "" then
+                reason
+
+            else
+                path ++ ": " ++ reason
+
+
+{-| Read a text.
+-}
+decode : Decode a => String -> Result Error a
+decode text =
+    toValue text |> Result.andThen (\value -> Codec.decode (In value) |> Result.mapError mismatch)
+
+
+mismatch : Problem -> Error
+mismatch problem =
+    case String.split ": " (Codec.problemToString problem) of
+        [ reason ] ->
+            Mismatch { path = "", reason }
+
+        path :: rest ->
+            Mismatch { path, reason = String.join ": " rest }
+
+        [] ->
+            Mismatch { path = "", reason = "" }
+
+
+{-| The text of a record, a dictionary or whatever else has fields. Those that are `Nothing` are left out. TOML has no text for a value without
+fields: it becomes that of the field `value`.
+-}
+encode : Encode a => a -> String
+encode a =
+    case Codec.encode a (Tree []) of
+        Tree (One value :: _) ->
+            fromValue value
+
+        _ ->
+            ""
+
+
+{-| Read a text of any shape. A list or table can be 500 deep in others.
+-}
+toValue : String -> Result Error Value
+toValue text =
+    case Reading.document text of
+        Ok value ->
+            Ok value
+
+        Err (Wrong at reason) ->
+            let
+                before =
+                    String.split "\n" (Bytes.toStringLossy (Bytes.slice 0 at (Bytes.fromString text)))
+            in
+            Err
+                (Malformed
+                    { line = List.length before
+                    , column = 1 + String.length (List.last before |> Maybe.withDefault "")
+                    , reason
+                    }
+                )
+
+
+
+-- READING A TYPE
+
+
+type In
+    = In Value
+
+
+expected : String -> Value -> Result Problem a
+expected what value =
+    Err
+        (Codec.problem
+            ("expected "
+                ++ what
+                ++ ", but this is "
+                ++
+                    (case value of
+                        Value.String _ ->
+                            "a string"
+
+                        Value.Int _ ->
+                            "a number"
+
+                        Value.Float _ ->
+                            "a number"
+
+                        Value.Bool True ->
+                            "true"
+
+                        Value.Bool False ->
+                            "false"
+
+                        Value.List _ ->
+                            "an array"
+
+                        Value.Table _ ->
+                            "a table"
+
+                        _ ->
+                            "a date or time"
+                    )
+            )
+        )
+
+
+instance Reader In where
+    readNull _ =
+        False
+
+    readBool (In value) =
+        case value of
+            Value.Bool b ->
+                Ok b
+
+            _ ->
+                expected "true or false" value
+
+    readInt (In value) =
+        case value of
+            Value.Int n ->
+                Ok n
+
+            _ ->
+                expected "an integer" value
+
+    readFloat (In value) =
+        case value of
+            Value.Float x ->
+                Ok x
+
+            Value.Int n ->
+                Ok (toFloat n)
+
+            _ ->
+                expected "a number" value
+
+    readString (In value) =
+        case value of
+            Value.String text ->
+                Ok text
+
+            Value.Instant instant ->
+                Ok (Instant.toIso instant)
+
+            Value.DateTime date time ->
+                Ok (Date.toIso date ++ "T" ++ Time.toIso time)
+
+            Value.Date date ->
+                Ok (Date.toIso date)
+
+            Value.Time time ->
+                Ok (Time.toIso time)
+
+            _ ->
+                expected "a string" value
+
+    foldItems f done (In value) =
+        case value of
+            Value.List items ->
+                foldItemsFrom f 0 items done
+
+            _ ->
+                expected "an array" value
+
+    foldFields f done (In value) =
+        case value of
+            Value.Table entries ->
+                foldEntries f entries done
+
+            _ ->
+                expected "a table" value
+
+    findField name (In value) =
+        Value.get [ name ] value |> Maybe.map In
+
+    readObject (In value) =
+        case value of
+            Value.Table _ ->
+                Ok ()
+
+            _ ->
+                expected "a table" value
+
+    onlyField (In value) =
+        case value of
+            Value.Table [ ( name, inner ) ] ->
+                Just ( name, In inner )
+
+            _ ->
+                Nothing
+
+    itemOf i count (In value) =
+        case value of
+            Value.List items ->
+                case List.get i items of
+                    Just item ->
+                        if List.length items == count then
+                            Ok (In item)
+
+                        else
+                            Err (Codec.problem ("expected " ++ String.fromInt count ++ " elements"))
+
+                    Nothing ->
+                        Err (Codec.problem ("expected " ++ String.fromInt count ++ " elements"))
+
+            _ ->
+                expected "an array" value
+
+
+foldItemsFrom : (Int -> In -> b -> Result Problem b) -> Int -> List Value -> b -> Result Problem b
+foldItemsFrom f i items done =
+    case items of
+        [] ->
+            Ok done
+
+        item :: rest ->
+            case f i (In item) done of
+                Ok next ->
+                    foldItemsFrom f (i + 1) rest next
+
+                Err why ->
+                    Err why
+
+
+foldEntries : (String -> In -> b -> Result Problem b) -> List ( String, Value ) -> b -> Result Problem b
+foldEntries f entries done =
+    case entries of
+        [] ->
+            Ok done
+
+        ( name, value ) :: rest ->
+            case f name (In value) done of
+                Ok next ->
+                    foldEntries f rest next
+
+                Err why ->
+                    Err why
+
+
+
+-- WRITING A TYPE
+
+
+{-| What is not finished, the innermost first.
+-}
+type Tree
+    = Tree (List Part)
+
+
+type Part
+    = One Value
+    | Items (List Value)
+    | Fields (List ( String, Value ))
+    | Name String
+
+
+put : Value -> Tree -> Tree
+put value (Tree parts) =
+    case parts of
+        (Items items) :: rest ->
+            Tree (Items (List.push value items) :: rest)
+
+        (Name name) :: (Fields fields) :: rest ->
+            Tree (Fields (List.push ( name, value ) fields) :: rest)
+
+        _ ->
+            Tree (One value :: parts)
+
+
+begin : Part -> Tree -> Tree
+begin part (Tree parts) =
+    Tree (part :: parts)
+
+
+end : Tree -> Tree
+end (Tree parts) =
+    case parts of
+        (Items items) :: rest ->
+            put (Value.List items) (Tree rest)
+
+        (Fields fields) :: rest ->
+            put (Value.Table fields) (Tree rest)
+
+        _ ->
+            Tree parts
+
+
+instance Writer Tree where
+    writeNull (Tree parts) =
+        case parts of
+            (Name _) :: rest ->
+                Tree rest
+
+            _ ->
+                Tree parts
+
+    writeBool b =
+        put (Value.Bool b)
+
+    writeInt n =
+        put (Value.Int n)
+
+    writeFloat x =
+        put (Value.Float x)
+
+    writeString s =
+        put (Value.String s)
+
+    startList _ =
+        begin (Items [])
+
+    nextItem _ tree =
+        tree
+
+    endList =
+        end
+
+    startObject _ =
+        begin (Fields [])
+
+    nextField _ name =
+        begin (Name name)
+
+    endObject =
+        end
+
+
+
+-- WRITING A TEXT
+
+
+{-| The text of a value, which is mostly a `Table`; see `encode` for others.
+-}
+fromValue : Value -> String
+fromValue value =
+    case value of
+        Value.Table entries ->
+            tableText "" entries ""
+
+        _ ->
+            "value = " ++ inline value ++ "\n"
+
+
+{-| Its own entries come first, as those after a header belong to that.
+-}
+tableText : String -> List ( String, Value ) -> String -> String
+tableText path entries before =
+    let
+        ( tables, others ) =
+            List.partition (\( _, value ) -> hasHeader value) entries
+
+        own =
+            List.foldl (\( name, value ) text -> text ++ nameText name ++ " = " ++ inline value ++ "\n") before others
+    in
+    List.foldl (\( name, value ) text -> headed (path ++ nameText name) value text) own tables
+
+
+hasHeader : Value -> Bool
+hasHeader value =
+    case value of
+        Value.Table _ ->
+            True
+
+        Value.List items ->
+            not (List.isEmpty items) && List.all isTable items
+
+        _ ->
+            False
+
+
+isTable : Value -> Bool
+isTable value =
+    case value of
+        Value.Table _ ->
+            True
+
+        _ ->
+            False
+
+
+headed : String -> Value -> String -> String
+headed path value before =
+    case value of
+        Value.Table entries ->
+            if not (List.isEmpty entries) && List.all (\( _, inner ) -> hasHeader inner) entries then
+                tableText (path ++ ".") entries before
+
+            else
+                tableText (path ++ ".") entries (gapAfter before ++ "[" ++ path ++ "]\n")
+
+        Value.List items ->
+            List.foldl
+                (\item text ->
+                    case item of
+                        Value.Table entries ->
+                            tableText (path ++ ".") entries (gapAfter text ++ "[[" ++ path ++ "]]\n")
+
+                        _ ->
+                            text
+                )
+                before
+                items
+
+        _ ->
+            before
+
+
+gapAfter : String -> String
+gapAfter before =
+    if before == "" then
+        ""
+
+    else
+        before ++ "\n"
+
+
+nameText : String -> String
+nameText name =
+    if name /= "" && String.all (\c -> Char.isAlphaNum c || c == '-' || c == '_') name then
+        name
+
+    else
+        quote name
+
+
+inline : Value -> String
+inline value =
+    case value of
+        Value.String text ->
+            quote text
+
+        Value.Int n ->
+            String.fromInt n
+
+        Value.Float x ->
+            floatText x
+
+        Value.Bool True ->
+            "true"
+
+        Value.Bool False ->
+            "false"
+
+        Value.Instant instant ->
+            Instant.toIso instant
+
+        Value.DateTime date time ->
+            Date.toIso date ++ "T" ++ Time.toIso time
+
+        Value.Date date ->
+            Date.toIso date
+
+        Value.Time time ->
+            Time.toIso time
+
+        Value.List items ->
+            "[" ++ String.join ", " (List.map inline items) ++ "]"
+
+        Value.Table [] ->
+            "{}"
+
+        Value.Table entries ->
+            "{ " ++ String.join ", " (List.map (\( name, inner ) -> nameText name ++ " = " ++ inline inner) entries) ++ " }"
+
+
+floatText : Float -> String
+floatText x =
+    if isNaN x then
+        "nan"
+
+    else if isInfinite x then
+        if x > 0 then
+            "inf"
+
+        else
+            "-inf"
+
+    else
+        let
+            text =
+                String.fromFloat x
+        in
+        if String.any (\c -> c == '.' || c == 'e') text then
+            text
+
+        else
+            text ++ ".0"
+
+
+quote : String -> String
+quote text =
+    "\"" ++ (if String.any needsEscape text then String.foldl (\c before -> before ++ escaped c) "" text else text) ++ "\""
+
+
+needsEscape : Char -> Bool
+needsEscape c =
+    c == '"' || c == '\\' || c < ' ' || c == '\u{007F}'
+
+
+escaped : Char -> String
+escaped c =
+    case c of
+        '"' ->
+            "\\\""
+
+        '\\' ->
+            "\\\\"
+
+        '\n' ->
+            "\\n"
+
+        '\t' ->
+            "\\t"
+
+        '\u{000D}' ->
+            "\\r"
+
+        _ ->
+            if needsEscape c then
+                "\\x" ++ String.padLeft 2 '0' (hex (Char.toCode c))
+
+            else
+                String.fromChar c
+
+
+hex : Int -> String
+hex n =
+    Bytes.toHex (Bytes.fromList [ n ])

@@ -1,0 +1,45 @@
+module Toml.Value exposing (Value(..), get)
+
+{-| What is in a file whose shape no type has. `Toml.toValue` reads it and `Toml.fromValue` writes it.
+
+@docs Value, get
+
+-}
+
+import Date exposing (Date)
+import Instant exposing (Instant)
+import Time exposing (Time)
+
+
+{-| The entries of a table are in the order of the file, each name once. An `Instant` is a date and a time with an offset from UTC, and a `DateTime` one
+without.
+-}
+type Value
+    = String String
+    | Int Int
+    | Float Float
+    | Bool Bool
+    | Instant Instant
+    | DateTime Date Time
+    | Date Date
+    | Time Time
+    | List (List Value)
+    | Table (List ( String, Value ))
+
+
+{-| What is at the end of these names, one in the other.
+
+    Toml.toValue text |> Result.map (Value.get [ "server", "port" ])
+
+-}
+get : List String -> Value -> Maybe Value
+get names value =
+    case ( names, value ) of
+        ( [], _ ) ->
+            Just value
+
+        ( name :: rest, Table entries ) ->
+            List.find (\( key, _ ) -> key == name) entries |> Maybe.andThen (\( _, inner ) -> get rest inner)
+
+        _ ->
+            Nothing
