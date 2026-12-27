@@ -36,9 +36,8 @@ A date is read as `Date`, `Time` or `Instant`. `Toml.Value` is for a file whose 
 
 All of it: `nuni doc Toml` and `nuni doc Toml.Value`.
 
-## Where it is made
+## Status
 
-This repository is written from [`packages/toml`](https://github.com/nuni-lang/nuni/tree/master/packages/toml) of nuni, where its issues and
-changes belong. nuni is an alpha version, so both may change.
+nuni is an alpha version, so both the language and this package may change.
 
-`tests/toml-test.json` is made of toml-test, under [its licence](tests/toml-test-LICENSE). It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
+It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
