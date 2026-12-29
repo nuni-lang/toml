@@ -795,7 +795,7 @@ escape bytes i =
 
 coded : Bytes -> Int -> Int -> Step String
 coded bytes i size =
-    case numberOf 16 (part i (i + size) bytes) of
+    case String.foldl (digit 16) (Just 0) (part i (i + size) bytes) of
         Just code ->
             if Bytes.width bytes < i + size || code > 0x0010FFFF || code >= 0xD800 && code <= 0xDFFF then
                 Err (Wrong i "this is no character")
@@ -940,8 +940,11 @@ digit base c before =
             if code >= 97 then
                 code - 87
 
-            else
+            else if code <= 57 then
                 code - 48
+
+            else
+                base
     in
     case before of
         Just n ->

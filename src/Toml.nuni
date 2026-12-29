@@ -567,6 +567,9 @@ floatText x =
         else
             "-inf"
 
+    else if x == 0 && 1 / x < 0 then
+        "-0.0"
+
     else
         let
             text =
@@ -609,7 +612,8 @@ escaped c =
 
         _ ->
             if needsEscape c then
-                "\\x" ++ String.padLeft 2 '0' (hex (Char.toCode c))
+                -- `\x7f` is new in TOML 1.1, and many read 1.0.
+                "\\u00" ++ String.padLeft 2 '0' (hex (Char.toCode c))
 
             else
                 String.fromChar c

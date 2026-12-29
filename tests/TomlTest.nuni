@@ -244,6 +244,9 @@ reading =
         [ is "no value" "a = 1\nb =" "line 2, column 4: expected a value"
         , is "a word" "a = yes" "line 1, column 5: `yes` is no value; a text needs quotes"
         , is "a number" "a = 012" "line 1, column 5: `012` is no number that fits in 64 bits, no date and no time"
+        , is "what comes after 9 is no digit of base 16" "a = 0x1:" "line 1, column 5: `0x1:` is no number that fits in 64 bits, no date and no time"
+        , is "nor in a text" "a = \"\\u007:\"" "line 1, column 8: expected 4 digits, 0 to 9 and A to F"
+        , is "and `_` is only in numbers" "a = \"\\u0_07\"" "line 1, column 8: expected 4 digits, 0 to 9 and A to F"
         , is "a name twice" "\"é\".a = 1\n\"é\".a = 2" "line 2, column 1: `a` has a value already"
         , is "a table twice" "[a]\n[b]\n[a]" "line 3, column 2: the table `a` is there already"
         , is "two on a line" "a = \"é\" b = 2" "line 1, column 9: expected the end of the line"
@@ -293,6 +296,8 @@ f = 1e+30
 "i j" = 1
 """
                         )
+        , test "so that readers of TOML 1.0 know it" <|
+            \_ -> Toml.encode { a = "\u{007F}\u{0001}", b = -1 / (1 / 0) } |> Result.mapError Toml.errorToString |> Expect.equal (Ok "a = \"\\u007f\\u0001\"\nb = -0.0\n")
         , test "a value alone" <|
             \_ -> Toml.encode [ 1.5 ] |> Result.mapError Toml.errorToString |> Expect.equal (Err "a TOML text is a table, so it needs a value with fields")
         , test "nothing in a list" <|
