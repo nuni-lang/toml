@@ -40,4 +40,4 @@ All of it: `nuni doc Toml` and `nuni doc Toml.Value`.
 
 nuni is an alpha version, so both the language and this package may change.
 
-It is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you like.
+It is under the [MIT licence](LICENSE).
