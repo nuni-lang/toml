@@ -138,10 +138,7 @@ expected what value =
                         Value.String _ ->
                             "a string"
 
-                        Value.Int _ ->
-                            "a number"
-
-                        Value.Float _ ->
+                        Value.Int _ | Value.Float _ ->
                             "a number"
 
                         Value.Bool True ->
